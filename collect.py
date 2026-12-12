@@ -42,6 +42,14 @@ def _sanitize(text):
     return _AMP_RE.sub("&amp;", _CTRL_RE.sub("", text))
 
 
+def _log_result_code(root, base_url):
+    """정상(00/0)이 아닌 resultCode 를 로그에 남긴다 — 2026-12-12 대구가 오류 메시지 없이 0건이 됐다."""
+    code = (root.findtext(".//resultCode") or "").strip()
+    if code and code not in ("00", "0", "000"):
+        msg = (root.findtext(".//resultMsg") or "").strip()
+        print(f"  resultCode={code} resultMsg={msg} ({base_url.rsplit('/', 2)[-2]})", file=sys.stderr)
+
+
 def fetch_xml(base_url, params):
     """OpenAPI 호출 후 XML 루트 반환. 깨진 토큰은 정제 후 재파싱(실패 시 None)."""
     qs = urllib.parse.urlencode({**params, "serviceKey": KEY})
@@ -50,7 +58,9 @@ def fetch_xml(base_url, params):
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         raw = resp.read().decode("utf-8", "replace")
     try:
-        return ET.fromstring(raw)
+        root = ET.fromstring(raw)
+        _log_result_code(root, base_url)
+        return root
     except ET.ParseError:
         # 제어문자/비이스케이프 & 정제 후 재시도 (특정 강좌 설명에 섞여 있음)
         try:
@@ -333,15 +343,59 @@ SOURCES = [
 ]
 
 
-def main():
-    print(f"[{TODAY}] 수집 시작...")
-    all_courses, stats = [], {}
-    for name, fn in SOURCES:
+# ── 0건 방어 ─────────────────────────────────────────────
+# 🚨2026-12-12 03:00 대구가 **오류 메시지 없이 0건**으로 끝나(전날 628건) 앱 강좌가 777→150 으로
+#   줄어든 채 push 됐다. API 는 몇 시간 뒤 정상이었다 — 일시 장애다.
+#   ① 0건이면 잠시 뒤 한 번 더 받는다. ② 그래도 0건이고 직전 파일에 그 출처 강좌가
+#   `KEEP_PREV_MIN` 건 이상이면, 직전 강좌 중 아직 접수 가능·교육 미종료인 것을 그대로 둔다.
+#   ⚠️출처 구분은 `insttNm`/`edcRdnmadr` 접두로 한다(직전 파일에 출처 필드가 없다).
+RETRY_DELAY_S = 60
+KEEP_PREV_MIN = 30
+_SOURCE_ADDR_PREFIX = {"seoul_everlearning": "서울특별시", "daegu": "대구광역시"}
+
+
+def _prev_courses(name, path="data/courses.json"):
+    prefix = _SOURCE_ADDR_PREFIX.get(name)
+    if not prefix:
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            prev = json.load(f)
+    except Exception:
+        return []
+    if (prev.get("sources") or {}).get(name, 0) < KEEP_PREV_MIN:
+        return []
+    return [c for c in prev.get("courses", [])
+            if c.get("edcRdnmadr", "").startswith(prefix)
+            and is_open_or_upcoming(c.get("rceptEndDate", ""))]
+
+
+def _collect_source(name, fn):
+    import time
+    for attempt in (1, 2):
         try:
             got = fn()
         except Exception as e:  # 한 소스가 실패해도 나머지는 계속
-            print(f"  [{name}] 수집 실패: {e}", file=sys.stderr)
+            print(f"  [{name}] 수집 실패({attempt}차): {e}", file=sys.stderr)
             got = []
+        if got or attempt == 2:
+            return got, False
+        print(f"  [{name}] 0건 — {RETRY_DELAY_S}초 뒤 재시도", file=sys.stderr)
+        time.sleep(RETRY_DELAY_S)
+    return [], False
+
+
+def main():
+    print(f"[{TODAY}] 수집 시작...")
+    all_courses, stats, kept = [], {}, []
+    for name, fn in SOURCES:
+        got, _ = _collect_source(name, fn)
+        if not got:
+            prev = _prev_courses(name)
+            if prev:
+                print(f"  [{name}] 0건이 이어져 직전 자료 {len(prev)}건을 유지", file=sys.stderr)
+                kept.append(name)
+                got = prev
         got = [clean_course(c) for c in got]
         finished = sum(1 for c in got if is_finished(c))
         got = [c for c in got if c["lctreNm"] and not is_finished(c)]
@@ -363,6 +417,7 @@ def main():
         "generatedAt": datetime.datetime.now().isoformat(timespec="seconds"),
         "count": len(deduped),
         "sources": stats,
+        "keptPrevious": kept,
         "courses": deduped,
     }
     os.makedirs("data", exist_ok=True)
